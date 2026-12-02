@@ -1,0 +1,432 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apk.yml']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      - name: Fichiers Gradle
+        run: |
+          mkdir -p "$(dirname proj/settings.gradle)"
+          cat > proj/settings.gradle <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ClavierKYC"
+          include ':app'
+          EOF_FILE
+          mkdir -p "$(dirname proj/build.gradle)"
+          cat > proj/build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          EOF_FILE
+          mkdir -p "$(dirname proj/gradle.properties)"
+          cat > proj/gradle.properties <<'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          EOF_FILE
+          mkdir -p "$(dirname proj/app/build.gradle)"
+          cat > proj/app/build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.lushipratique.clavierkyc'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.lushipratique.clavierkyc'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          tasks.withType(JavaCompile).configureEach {
+              options.encoding = 'UTF-8'
+          }
+          dependencies {
+              implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
+              implementation 'com.google.mlkit:text-recognition:16.0.1'
+              implementation 'androidx.core:core:1.13.1'
+              implementation 'androidx.exifinterface:exifinterface:1.3.7'
+          }
+          EOF_FILE
+      - name: Manifeste et ressources
+        run: |
+          mkdir -p "$(dirname proj/app/src/main/AndroidManifest.xml)"
+          cat > proj/app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <intent>
+                      <action android:name="android.media.action.IMAGE_CAPTURE" />
+                  </intent>
+              </queries>
+              <application
+                  android:label="Clavier KYC"
+                  android:allowBackup="false"
+                  android:icon="@android:drawable/ic_menu_edit"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".KeyboardService"
+                      android:label="Clavier KYC"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_INPUT_METHOD">
+                      <intent-filter>
+                          <action android:name="android.view.InputMethod" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.view.im"
+                          android:resource="@xml/method" />
+                  </service>
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="com.lushipratique.clavierkyc.fp"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p "$(dirname proj/app/src/main/res/xml/method.xml)"
+          cat > proj/app/src/main/res/xml/method.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+              android:settingsActivity="com.lushipratique.clavierkyc.MainActivity">
+              <subtype
+                  android:label="Français AZERTY"
+                  android:imeSubtypeLocale="fr_FR"
+                  android:imeSubtypeMode="keyboard" />
+          </input-method>
+          EOF_FILE
+          mkdir -p "$(dirname proj/app/src/main/res/xml/file_paths.xml)"
+          cat > proj/app/src/main/res/xml/file_paths.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <cache-path name="cache" path="." />
+          </paths>
+          EOF_FILE
+      - name: Code - lecture de la carte
+        run: |
+          mkdir -p "$(dirname proj/app/src/main/java/com/lushipratique/clavierkyc/CardParser.java)"
+          cat > proj/app/src/main/java/com/lushipratique/clavierkyc/CardParser.java <<'EOF_FILE'
+          package com.lushipratique.clavierkyc;
+
+          import java.util.ArrayList;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          final class CardParser {
+              /** Les 9 points de Michel, dans son ordre. */
+              static final String[] KEYS = {"num", "nom", "postnom", "prenom", "lieu", "province", "territoire", "chefferie", "commune"};
+
+              private static final String ACC = "àâäéèêëîïôöùûüçÀÂÄÉÈÊËÎÏÔÖÙÛÜÇ";
+              private static final String PLAIN = "aaaeeeeiioouuucAAAEEEEIIOOUUUC";
+              private static final int CI = Pattern.CASE_INSENSITIVE;
+              private static final Pattern DATE = Pattern.compile("(\\d{1,2})\\s*[/.\\-]\\s*(\\d{1,2})\\s*[/.\\-]\\s*((?:19|20)\\d{2})");
+
+              /** Remplace les lettres accentuées par des lettres simples, une pour une : les positions restent les mêmes. */
+              static String fold(String s) {
+                  StringBuilder sb = new StringBuilder(s.length());
+                  for (int i = 0; i < s.length(); i++) {
+                      char c = s.charAt(i);
+                      int j = ACC.indexOf(c);
+                      sb.append(j >= 0 ? PLAIN.charAt(j) : c);
+                  }
+                  return sb.toString();
+              }
+
+              private static String g(Matcher m, int i, String t) {
+                  return m.start(i) < 0 ? "" : t.substring(m.start(i), m.end(i)).trim();
+              }
+
+              private static String clean(String s) {
+                  return s.replaceAll("\\s+", " ").trim();
+              }
+
+              static Map<String, String> parse(String raw) {
+                  Map<String, String> o = new LinkedHashMap<>();
+                  for (String k : KEYS) o.put(k, "");
+                  if (raw == null) return o;
+                  String t = raw.replace("\r", "").replace('\t', ' ');
+                  String f = fold(t);
+                  Matcher m;
+
+                  // 1. Numéro NN
+                  m = Pattern.compile("NN[^0-9\\n]{0,6}((?:\\d\\s?){10}\\d)", CI).matcher(f);
+                  if (m.find()) {
+                      o.put("num", g(m, 1, f).replaceAll("\\D", ""));
+                  } else {
+                      m = Pattern.compile("\\b\\d{11}\\b").matcher(f);
+                      if (m.find()) o.put("num", m.group());
+                  }
+
+                  // 2. Nom
+                  m = Pattern.compile("^[ ]*Nom[ ]*[:;.][ ]*(.+)$", CI | Pattern.MULTILINE).matcher(f);
+                  if (m.find()) {
+                      o.put("nom", g(m, 1, t).replaceAll("(?i)\\s+Sexe.*$", "").trim());
+                  }
+
+                  // 3 et 4. Post-nom / Prénom
+                  m = Pattern.compile("Post[- ]*nom\\s*/?\\s*Prenom[ ]*[:;.]?[ ]*([^\\n]*)", CI).matcher(f);
+                  if (m.find()) {
+                      String v = g(m, 1, t);
+                      if (v.isEmpty()) {
+                          String rest = t.substring(m.end()).trim();
+                          int nl = rest.indexOf('\n');
+                          String ln = (nl < 0 ? rest : rest.substring(0, nl)).trim();
+                          if (ln.indexOf(':') < 0) v = ln;
+                      }
+                      if (!v.isEmpty() && !v.matches("(?is).*(date|lieu|adresse|origine|sexe).*")) {
+                          int sl = v.indexOf('/');
+                          if (sl >= 0) {
+                              o.put("postnom", v.substring(0, sl).trim());
+                              o.put("prenom", v.substring(sl + 1).trim());
+                          } else {
+                              String[] p = v.split("\\s+");
+                              o.put("postnom", p[0]);
+                              if (p.length > 1) {
+                                  StringBuilder sb = new StringBuilder();
+                                  for (int i = 1; i < p.length; i++) {
+                                      if (i > 1) sb.append(' ');
+                                      sb.append(p[i]);
+                                  }
+                                  o.put("prenom", sb.toString());
+                              }
+                          }
+                      }
+                  }
+
+                  // 5. Lieu de naissance : après la date, ou sur la ligne suivante
+                  m = Pattern.compile("Date\\s*/?\\s*Lieu[^\\n]*", CI).matcher(f);
+                  if (m.find()) {
+                      String line = t.substring(m.start(), m.end());
+                      Matcher d = DATE.matcher(fold(line));
+                      String l = "";
+                      if (d.find()) l = line.substring(d.end()).replaceAll("^[\\s:;.,\\-]+", "").trim();
+                      if (l.isEmpty()) {
+                          for (String ln : t.substring(m.end()).split("\n")) {
+                              ln = ln.trim();
+                              if (ln.isEmpty()) continue;
+                              if (ln.indexOf(':') < 0 && ln.indexOf(';') < 0) l = ln;
+                              break;
+                          }
+                      }
+                      if (!l.isEmpty()) o.put("lieu", l);
+                  }
+
+                  // 9. Commune : la partie après la barre dans l'adresse (ex. MUNUKA/MANIKA -> MANIKA)
+                  m = Pattern.compile("Adresse\\s*[:;.]?\\s*(.*?)(?=Origine|Nom du pere|Lieu et date|\\z)", CI | Pattern.DOTALL).matcher(f);
+                  if (m.find()) {
+                      String a = clean(g(m, 1, t).replaceAll("(?i)Sexe\\s*[:;.]?\\s*[MF]\\b", ""));
+                      Matcher c = Pattern.compile("([A-Za-z\\-]{3,})\\s*/\\s*([A-Za-z\\-]{3,})").matcher(a);
+                      if (c.find()) o.put("commune", c.group(2));
+                  }
+
+                  // 6, 7 et 8. Origine, lue de droite à gauche : province, territoire, chefferie
+                  m = Pattern.compile("Origine\\s*[:;.]?\\s*(.*)", CI | Pattern.DOTALL).matcher(f);
+                  if (m.find()) {
+                      StringBuilder sb = new StringBuilder();
+                      for (String ln : g(m, 1, t).split("\n")) {
+                          ln = ln.trim();
+                          if (ln.isEmpty()) continue;
+                          if (ln.matches("[A-Za-z]?\\d{5,}") || fold(ln).matches("(?i).*(CENI|Nom du pere|Nom de la mere|Lieu et date).*")) break;
+                          if (sb.length() > 0) sb.append(' ');
+                          sb.append(ln);
+                      }
+                      String[] p = clean(sb.toString()).split("\\s*/\\s*");
+                      if (p.length >= 3) {
+                          o.put("province", p[p.length - 1].trim());
+                          o.put("territoire", p[p.length - 2].trim());
+                          StringBuilder ch = new StringBuilder();
+                          for (int i = 0; i < p.length - 2; i++) {
+                              if (i > 0) ch.append('/');
+                              ch.append(p[i].trim());
+                          }
+                          o.put("chefferie", ch.toString());
+                      } else if (p.length == 2 && !p[0].isEmpty()) {
+                          o.put("province", p[1].trim());
+                          o.put("territoire", p[0].trim());
+                      }
+                  }
+                  return o;
+              }
+
+              /** Devine de quel point il s'agit d'après le texte du champ affiché par Airtel (ex. "Prénom"). Renvoie null si inconnu. */
+              static String guessKey(String hint) {
+                  if (hint == null) return null;
+                  String s = fold(hint).toLowerCase(java.util.Locale.ROOT);
+                  if (s.trim().isEmpty()) return null;
+                  if (s.contains("identification") || s.matches("(?s).*\\bnn\\b.*") || s.contains("electeur")) return "num";
+                  if (s.contains("post")) return "postnom";
+                  if (s.contains("prenom")) return "prenom";
+                  if (s.contains("lieu")) return "lieu";
+                  if (s.contains("province")) return "province";
+                  if (s.contains("territoire")) return "territoire";
+                  if (s.contains("chefferie") || s.contains("secteur")) return "chefferie";
+                  if (s.contains("commune")) return "commune";
+                  if (s.contains("nom")) return "nom";
+                  return null;
+              }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname proj/app/src/main/java/com/lushipratique/clavierkyc/Store.java)"
+          cat > proj/app/src/main/java/com/lushipratique/clavierkyc/Store.java <<'EOF_FILE'
+          package com.lushipratique.clavierkyc;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+
+          final class Store {
+              static final String[] LABELS = {"NN", "Nom", "Post-nom", "Prénom", "Lieu naiss.", "Province", "Territoire", "Chefferie", "Commune"};
+
+              static SharedPreferences sp(Context c) {
+                  return c.getSharedPreferences("kyc", Context.MODE_PRIVATE);
+              }
+
+              static String get(Context c, String k) {
+                  return sp(c).getString("f_" + k, "");
+              }
+
+              static void put(Context c, String k, String v) {
+                  sp(c).edit().putString("f_" + k, v == null ? "" : v.trim()).apply();
+              }
+
+              static String raw(Context c) {
+                  return sp(c).getString("raw", "");
+              }
+
+              static void putRaw(Context c, String r) {
+                  sp(c).edit().putString("raw", r == null ? "" : r).putLong("stamp", System.currentTimeMillis()).apply();
+              }
+
+              static void clear(Context c) {
+                  sp(c).edit().clear().putLong("stamp", System.currentTimeMillis()).apply();
+              }
+          }
+          EOF_FILE
+      - name: Code - ecran photo
+        run: |
+          mkdir -p "$(dirname proj/app/src/main/java/com/lushipratique/clavierkyc/MainActivity.java)"
+          cat > proj/app/src/main/java/com/lushipratique/clavierkyc/MainActivity.java <<'EOF_FILE'
+          package com.lushipratique.clavierkyc;
+
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.Intent;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.Matrix;
+          import android.graphics.Rect;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.view.inputmethod.InputMethodManager;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import androidx.core.content.FileProvider;
+          import androidx.exifinterface.media.ExifInterface;
+          import com.google.mlkit.vision.common.InputImage;
+          import com.google.mlkit.vision.text.Text;
+          import com.google.mlkit.vision.text.TextRecognition;
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
+          import java.io.File;
+          import java.io.InputStream;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.List;
+          import java.util.Map;
+
+          public class MainActivity extends Activity {
+              private static final int RC_CAM = 1;
+              private static final int RC_GAL = 2;
+              private final EditText[] ed = new EditText[CardParser.KEYS.length];
+              private TextView status;
+              private boolean fromKeyboard = false;
+
+              private int dp(int v) {
+                  return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+              }
+
+              private Button btn(String t, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(t);
+                  b.setAllCaps(false);
+                  b.setOnClickListener(l);
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+                  p.topMargin = dp(8);
+                  b.setLayoutParams(p);
+                  return b;
+              }
+
+              @Override
+              protected void onCreate(Bundle s) {
+                  super.onCreate(s);
+                  ScrollView sv = new ScrollView(this);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(dp(16), dp(16), dp(16), dp(24));
+                  sv.addView(root);
+
+                  TextView title = new TextView(this);
+                  title.setText("Clavier KYC");
+                  title.setTextSize(22);
+                  root.addView(title);
+                  TextView help = new TextView(this);
+                  help.setText("Active le clavier, choisis-le, puis prends la photo de la carte. Dans Airtel, touche un champ : le clavier propose l'info qui correspond. Touche la barre rouge pour l'écrire.");
+                  help.setTextSize(14);
+                  root.addView(help);
+
+                  root.addView(btn("1. Activer le clavier", v -> startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))));
+                  root.addView(btn("2. Choisir le clavier", v -> ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).showInputMethodPicker()));
+        
